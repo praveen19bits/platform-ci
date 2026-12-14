@@ -1,0 +1,374 @@
+# Reusable DevSecOps pipeline for every Spring Boot service.
+# A service repo calls it with ~15 lines (see templates/caller-ci.yml).
+#
+#   secrets-scan ─┐
+#   build-test ───┼─► image (build → Trivy gate → push → sign → SBOM attest) ─► deploy (bump tag in ops repo)
+#   sca-config ───┘
+#   sast (CodeQL, reports to the Security tab, runs in parallel, does not block)
+#
+# On pull requests everything runs except push/sign/deploy, so a PR shows whether it would ship.
+#
+# Conventions:
+# - Every action is pinned to a full commit SHA (a tag can be moved by an attacker; a SHA cannot).
+#   The comment after each SHA is the human-readable version; Dependabot keeps both updated.
+# - No permissions at workflow level; each job asks only for what it needs.
+# - Security gates fail on HIGH/CRITICAL findings that have a fix available (--ignore-unfixed),
+#   so the team is only blocked by things it can actually act on.
+
+name: spring-boot-ci
+
+on:
+  workflow_call:
+    inputs:
+      service-name:
+        description: Service name. Used as the image name, ArgoCD app name and Kubernetes namespace.
+        required: true
+        type: string
+      java-version:
+        description: JDK version for build/test (the Dockerfile has its own base image).
+        type: string
+        default: "21"
+      ops-repo:
+        description: owner/name of the GitOps repo whose values file gets the new image tag.
+        type: string
+        default: praveen19bits/ops
+      environment:
+        description: Folder under gitops/envs/ to update.
+        type: string
+        default: local
+      severity:
+        description: Severities that fail the security gates.
+        type: string
+        default: HIGH,CRITICAL
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+      OPS_REPO_TOKEN:
+        required: false
+    outputs:
+      image:
+        description: Pushed image reference (repo:tag@digest), empty when nothing was pushed.
+        value: ${{ jobs.image.outputs.ref }}
+
+permissions: {}
+
+env:
+  TRIVY_VERSION: v0.77.0
+  GITLEAKS_VERSION: 8.30.1
+  # Pushing, signing and deploying only happen for a push to the default branch
+  IS_RELEASE: ${{ github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Secrets: scan the whole git history for committed credentials
+  # ---------------------------------------------------------------------------
+  secrets-scan:
+    name: Secrets scan (gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0            # full history: a secret deleted in a later commit is still leaked
+          persist-credentials: false
+
+      - name: Install gitleaks (checksum verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -sSfLO "$base/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          sha256sum --ignore-missing -c "gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          tar -xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Scan git history
+        # Exceptions: add a .gitleaksignore file (fingerprints) in the service repo
+        run: gitleaks git . --redact --verbose --exit-code 1
+
+  # ---------------------------------------------------------------------------
+  # 2. SAST: CodeQL static analysis of the Java code
+  #    Code scanning is free for public repos only, so it is skipped for private ones.
+  # ---------------------------------------------------------------------------
+  sast:
+    name: SAST (CodeQL)
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: java-kotlin
+          build-mode: none          # analyse sources without compiling: fast and enough for Java
+          queries: security-extended
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: codeql-java
+
+  # ---------------------------------------------------------------------------
+  # 3. Build and unit tests
+  # ---------------------------------------------------------------------------
+  build-test:
+    name: Build & test (Maven)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+      - name: mvn verify
+        run: mvn -B -ntp verify
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: target/surefire-reports/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 4. SCA + config: vulnerable dependencies in pom.xml, secrets/misconfig in files,
+  #    and Dockerfile best practices
+  # ---------------------------------------------------------------------------
+  sca-config:
+    name: Dependency & config scan (Trivy, hadolint)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dockerfile lint (hadolint)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+
+      - name: Trivy filesystem scan → SARIF (report only)
+        if: ${{ !github.event.repository.private }}
+        run: >
+          trivy fs . --scanners vuln,secret,misconfig
+          --severity "${{ inputs.severity }}" --ignore-unfixed
+          --format sarif --output trivy-fs.sarif --exit-code 0
+      - name: Upload SARIF to Security tab
+        if: ${{ always() && !github.event.repository.private && hashFiles('trivy-fs.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Trivy filesystem scan (gate)
+        # Accepted risks go in .trivyignore in the service repo, one CVE per line with a reason comment
+        run: >
+          trivy fs . --scanners vuln,secret,misconfig
+          --severity "${{ inputs.severity }}" --ignore-unfixed
+          --exit-code 1
+
+  # ---------------------------------------------------------------------------
+  # 5. Image: build → scan exactly that image → push → sign → attach signed SBOM
+  # ---------------------------------------------------------------------------
+  image:
+    name: Image build, scan, push & sign
+    needs: [secrets-scan, build-test, sca-config]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write                # keyless cosign signing uses the GitHub OIDC token
+    outputs:
+      ref: ${{ steps.push.outputs.ref }}
+      repository: ${{ steps.meta.outputs.repository }}
+      tag: ${{ steps.meta.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image name and tag
+        id: meta
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+          SERVICE: ${{ inputs.service-name }}
+        run: |
+          # Publish only for the default branch AND when registry credentials exist
+          # (a brand-new repo without secrets still gets the full build + scan, just no push)
+          publish=false
+          if [ "$IS_RELEASE" = "true" ] && [ "$HAS_TOKEN" = "true" ] && [ -n "$DOCKERHUB_USERNAME" ]; then publish=true; fi
+          if [ "$IS_RELEASE" = "true" ] && [ "$publish" = "false" ]; then
+            echo "::warning::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set: image is built and scanned but not pushed or deployed."
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          owner="${DOCKERHUB_USERNAME:-local}"
+          echo "repository=docker.io/${owner}/${SERVICE}" >> "$GITHUB_OUTPUT"
+          # Immutable tag = short commit SHA: every image traces back to one commit
+          echo "tag=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (load locally, do not push yet)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.repository }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+
+      - name: Trivy image scan → SARIF (report only)
+        if: ${{ !github.event.repository.private }}
+        run: >
+          trivy image "${{ steps.meta.outputs.repository }}:${{ steps.meta.outputs.tag }}"
+          --scanners vuln,secret --severity "${{ inputs.severity }}" --ignore-unfixed
+          --format sarif --output trivy-image.sarif --exit-code 0
+      - name: Upload SARIF to Security tab
+        if: ${{ always() && !github.event.repository.private && hashFiles('trivy-image.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Trivy image scan (gate)
+        run: >
+          trivy image "${{ steps.meta.outputs.repository }}:${{ steps.meta.outputs.tag }}"
+          --scanners vuln,secret --severity "${{ inputs.severity }}" --ignore-unfixed
+          --exit-code 1
+
+      - name: Generate SBOM (CycloneDX)
+        run: >
+          trivy image "${{ steps.meta.outputs.repository }}:${{ steps.meta.outputs.tag }}"
+          --format cyclonedx --output sbom.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ inputs.service-name }}-${{ steps.meta.outputs.tag }}
+          path: sbom.cdx.json
+          retention-days: 30
+
+      # ---- everything below only runs for a push to the default branch ----
+      - name: Log in to Docker Hub
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push the scanned image
+        id: push
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.repository }}:${{ steps.meta.outputs.tag }}
+        run: |
+          # Push the exact image that passed the scan (no rebuild between scan and push)
+          docker push "$IMAGE"
+          repo_digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          digest="${repo_digest#*@}"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=${IMAGE}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.meta.outputs.publish == 'true'
+
+      - name: Sign image and attest SBOM (keyless, Sigstore)
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          REF: ${{ steps.meta.outputs.repository }}@${{ steps.push.outputs.digest }}
+        run: |
+          # No private key to manage: the signature is bound to this workflow's GitHub OIDC identity
+          cosign sign --yes "$REF"
+          cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$REF"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ inputs.service-name }}"
+            echo "- Image: \`${{ steps.meta.outputs.repository }}:${{ steps.meta.outputs.tag }}\`"
+            echo "- Digest: \`${{ steps.push.outputs.digest || 'not pushed (PR or non-default branch)' }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 6. Deploy = a Git commit. Bump the image in the ops repo; ArgoCD does the rest.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Update GitOps repo
+    needs: image
+    if: ${{ needs.image.outputs.digest != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VALUES_FILE: ops/gitops/envs/${{ inputs.environment }}/${{ inputs.service-name }}/values.yaml
+    steps:
+      - name: Check out ops repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.ops-repo }}
+          token: ${{ secrets.OPS_REPO_TOKEN }}
+          path: ops
+
+      - name: Set image repository, tag and digest
+        env:
+          REPOSITORY: ${{ needs.image.outputs.repository }}
+          TAG: ${{ needs.image.outputs.tag }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          if [ ! -f "$VALUES_FILE" ]; then
+            echo "::error::$VALUES_FILE not found. Onboard the service first: scripts/new-service.ps1 -Name ${{ inputs.service-name }} in the ops repo."
+            exit 1
+          fi
+          # yq is preinstalled on GitHub-hosted Ubuntu runners
+          yq -i '.image.repository = strenv(REPOSITORY) | .image.tag = strenv(TAG) | .image.digest = strenv(DIGEST)' "$VALUES_FILE"
+          git -C ops diff
+
+      - name: Commit and push (retry if another service pushed first)
+        env:
+          SERVICE: ${{ inputs.service-name }}
+          TAG: ${{ needs.image.outputs.tag }}
+          SOURCE: ${{ github.repository }}@${{ github.sha }}
+        run: |
+          cd ops
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "Nothing to change"; exit 0; fi
+          git commit -m "deploy(${SERVICE}): ${TAG}" -m "Source: ${SOURCE}"
+          for attempt in 1 2 3 4 5; do
+            git push && exit 0
+            echo "Push rejected (attempt $attempt), rebasing on latest ops main"
+            sleep $((attempt * 3))
+            git pull --rebase
+          done
+          echo "::error::Could not push to the ops repo"; exit 1

@@ -1,0 +1,22 @@
+# Copy to <service-repo>/.github/dependabot.yml
+# Weekly PRs for vulnerable/outdated dependencies. Each PR runs the full CI pipeline,
+# so the security gates verify the upgrade before you merge.
+version: 2
+updates:
+  - package-ecosystem: maven
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      spring:
+        patterns: ["org.springframework*"]
+
+  - package-ecosystem: docker        # base image digests in the Dockerfile
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

@@ -1,0 +1,29 @@
+# Copy to <service-repo>/.github/workflows/ci.yml and change ONLY service-name.
+# The whole pipeline lives in praveen19bits/platform-ci, so every service gets
+# the same security checks and improvements arrive in one place.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch cancels the older, still-running pipeline
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Upper bound of what the reusable workflow's jobs may request
+permissions:
+  contents: read
+  security-events: write   # upload SARIF (CodeQL, Trivy) to the Security tab
+  actions: read            # CodeQL
+  id-token: write          # cosign keyless signing
+
+jobs:
+  pipeline:
+    uses: praveen19bits/platform-ci/.github/workflows/spring-boot-ci.yml@main
+    with:
+      service-name: CHANGE-ME          # = image name = ArgoCD app = Kubernetes namespace
+    secrets: inherit                    # DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, OPS_REPO_TOKEN
