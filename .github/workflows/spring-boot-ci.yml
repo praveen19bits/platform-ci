@@ -162,6 +162,17 @@ jobs:
           dockerfile: Dockerfile
           failure-threshold: warning
 
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          cache: maven
+
+      # Trivy resolves the pom.xml dependency tree itself; without a warm ~/.m2,
+      # it re-fetches every POM from Maven Central and shared runner IPs get 429-rate-limited.
+      - name: Populate local Maven cache
+        run: mvn -B -ntp dependency:resolve
+
       - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: ${{ env.TRIVY_VERSION }}
