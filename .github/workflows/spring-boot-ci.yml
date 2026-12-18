@@ -40,9 +40,16 @@ on:
         description: Severities that fail the security gates.
         type: string
         default: HIGH,CRITICAL
+      dockerhub-username:
+        description: >-
+          Docker Hub namespace to push images to. Not a secret (it's the public
+          registry owner visible in every pushed image tag) - deliberately a
+          plain input, not secrets.DOCKERHUB_USERNAME: a job output containing
+          a secret value is silently blanked by GitHub Actions when read by a
+          dependent job, which broke image.repository for every deploy.
+        type: string
+        default: ""
     secrets:
-      DOCKERHUB_USERNAME:
-        required: false
       DOCKERHUB_TOKEN:
         required: false
       OPS_REPO_TOKEN:
@@ -222,7 +229,7 @@ jobs:
       - name: Image name and tag
         id: meta
         env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_USERNAME: ${{ inputs.dockerhub-username }}
           HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
           SERVICE: ${{ inputs.service-name }}
         run: |
@@ -231,7 +238,7 @@ jobs:
           publish=false
           if [ "$IS_RELEASE" = "true" ] && [ "$HAS_TOKEN" = "true" ] && [ -n "$DOCKERHUB_USERNAME" ]; then publish=true; fi
           if [ "$IS_RELEASE" = "true" ] && [ "$publish" = "false" ]; then
-            echo "::warning::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN secrets not set: image is built and scanned but not pushed or deployed."
+            echo "::warning::dockerhub-username input / DOCKERHUB_TOKEN secret not set: image is built and scanned but not pushed or deployed."
           fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           owner="${DOCKERHUB_USERNAME:-local}"
@@ -293,7 +300,7 @@ jobs:
         if: steps.meta.outputs.publish == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          username: ${{ inputs.dockerhub-username }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Push the scanned image

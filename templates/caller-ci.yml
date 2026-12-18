@@ -26,4 +26,5 @@ jobs:
     uses: praveen19bits/platform-ci/.github/workflows/spring-boot-ci.yml@main
     with:
       service-name: CHANGE-ME          # = image name = ArgoCD app = Kubernetes namespace
-    secrets: inherit                    # DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, OPS_REPO_TOKEN
+      dockerhub-username: praveen19bits # not a secret: the public Docker Hub namespace
+    secrets: inherit                    # DOCKERHUB_TOKEN, OPS_REPO_TOKEN
