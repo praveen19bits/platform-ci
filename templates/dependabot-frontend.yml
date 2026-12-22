@@ -1,0 +1,19 @@
+# Copy to <frontend-repo>/.github/dependabot.yml
+# Weekly PRs for vulnerable/outdated dependencies. Each PR runs the full CI pipeline,
+# so the security gates verify the upgrade before you merge.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker        # base images in the Dockerfile
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
